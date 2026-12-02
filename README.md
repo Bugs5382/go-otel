@@ -1,6 +1,6 @@
 # go-otel 🔭
 
-> 📡 Tiny OpenTelemetry bootstrap for Go services — one call wires OTLP/gRPC trace **and** metric exporters into global providers, installs W3C trace-context propagation, and ships instrument helpers, RED HTTP middleware, opt-in filtered log export and default-deny telemetry filters.
+> 📡 Tiny OpenTelemetry bootstrap for Go services — one call wires OTLP/gRPC trace **and** metric exporters into global providers, installs W3C trace-context propagation, and ships instrument helpers, RED HTTP middleware, a Prometheus scrape endpoint, opt-in filtered log export and default-deny telemetry filters.
 
 ## 📦 Install
 
@@ -63,7 +63,7 @@ tests, or an environment that has none). `Init` still installs the tracer and
 meter providers and the W3C propagator, so spans get real trace IDs and an
 incoming `traceparent` is continued and passed on to downstream calls. No
 exporter is built: spans and metrics are dropped, and `shutdown` has nothing to
-flush.
+flush. Metrics can still be [scraped](#-prometheus-scrape-endpoint).
 
 To make export opt-in through the environment, pass the standard variable
 straight through. Use the URL form, because the OpenTelemetry SDK also reads
@@ -299,6 +299,9 @@ requests.Add(ctx, 1)
 
 latency := otel.Histogram("db.query.duration", "Query duration.", "s")
 latency.Record(ctx, 0.042)
+
+depth := otel.Gauge("queue.depth", "Jobs waiting.", "")
+depth.Record(ctx, 3)
 ```
 
 Wrap an `http.Handler` with the middleware to record the RED signals (request
@@ -317,9 +320,57 @@ middleware and the mux that copies the request (`r.WithContext`) loses it. A req
 with no pattern reports its raw path as `http.route`, or `unmatched` with the
 [telemetry filter](#-telemetry-filter) on.
 
+## 🔥 Prometheus scrape endpoint
+
+For a service that Prometheus scrapes, the `promscrape` package gives you an
+`Init` option and an `http.Handler`. It works with an OTLP endpoint, where the
+push carries on as before, and without one:
+
+```go
+import (
+	otel "github.com/Bugs5382/go-otel"
+	"github.com/Bugs5382/go-otel/promscrape"
+)
+
+scrape, metrics, err := promscrape.New()
+if err != nil {
+	log.Fatal(err)
+}
+shutdown, err := otel.InitWithOptions(ctx, "my-service", os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"), scrape)
+if err != nil {
+	log.Fatal(err)
+}
+defer shutdown(context.Background())
+
+mux := http.NewServeMux()
+mux.Handle("GET /metrics", metrics)
+```
+
+The counters, histograms, gauges and the `Metrics` middleware all show up.
+Create them after `Init`. Names follow the Prometheus conventions: a counter
+`orders.placed` is `orders_placed_total`, and a histogram `db.query.duration` in
+`s` is `db_query_duration_seconds`. Each `New` serves one `Init`.
+
+- 🔒 **No resource.** There is no `target_info` series, so `service.name` and
+  `OTEL_RESOURCE_ATTRIBUTES` stay out. Prometheus names the target with its own
+  `job` and `instance` labels.
+- 🔒 **No scope attributes.** Each series carries its scope's name, version and
+  schema URL only. Two scopes that differ only by their attributes become the
+  same series, so give them different names.
+- 🛡️ **Same metric filter.** `WithTelemetryFilter` and the metric allow options
+  apply to the scrape too.
+- ⚠️ **Yours to protect.** The handler has no authentication. The Go runtime and
+  process collectors aren't included.
+
+Only a program that imports `promscrape` builds the Prometheus libraries in,
+though they are listed in this module's `go.mod`.
+
+For another pull exporter, `WithMetricReader` adds any OpenTelemetry SDK metric
+reader to the same meter provider.
+
 ## 🧼 Neutral surface (no raw otel imports)
 
-`Counter`/`Histogram` above return the raw `go.opentelemetry.io/otel/metric`
+`Counter`/`Histogram`/`Gauge` above return the raw `go.opentelemetry.io/otel/metric`
 types, and stay that way for existing callers. If you'd rather your own code
 never imports a `go.opentelemetry.io/otel/...` package, use the neutral
 constructors instead — they wrap the same instruments behind interfaces built
@@ -331,10 +382,14 @@ orders.Add(ctx, 1, otel.KV("outcome", "ok"), otel.KV("region", "us-east"))
 
 latency := otel.NewHistogram("db.query.duration", "Query duration.", "s")
 latency.Record(ctx, 0.042, otel.KV("outcome", "ok"))
+
+depth := otel.NewGauge("queue.depth", "Jobs waiting.", "")
+depth.Set(ctx, 3, otel.KV("queue", "inbound"))
 ```
 
-`NewCounter`/`NewHistogram` return `CounterMetric`/`HistogramMetric` — not
-`Counter`/`Histogram` — because those names are already taken by the
+`NewCounter`/`NewHistogram`/`NewGauge` return
+`CounterMetric`/`HistogramMetric`/`GaugeMetric` — not
+`Counter`/`Histogram`/`Gauge` — because those names are already taken by the
 raw-returning functions above (a function and a type can't share a name in one
 Go package). `KV(key string, val any) Attr` accepts `string`, `bool`, `int`,
 `int64`, `float64`, and slices of those directly; any other value type is

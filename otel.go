@@ -56,7 +56,8 @@ import (
 // An empty (or all-whitespace) otlpEndpoint runs Init without a collector: the
 // providers and the W3C propagator are installed as usual, so spans get real
 // trace IDs and trace context still flows across process boundaries, but no
-// exporter is built and spans and metrics are dropped. This suits local
+// exporter is built: spans are dropped, and metrics reach only the readers added
+// with WithMetricReader. This suits local
 // development, tests, and environments with no collector. Pass
 // os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") to make export opt-in by
 // environment.
@@ -71,6 +72,7 @@ type config struct {
 	insecureSkipVerify bool
 	logs               logConfig
 	filter             filterConfig
+	readers            []sdkmetric.Reader
 }
 
 // WithInsecureSkipVerify turns off certificate validation on an https endpoint
@@ -81,6 +83,19 @@ type config struct {
 // is on (see WithLogs).
 func WithInsecureSkipVerify(skip bool) Option {
 	return func(c *config) { c.insecureSkipVerify = skip }
+}
+
+// WithMetricReader adds a reader to the meter provider, next to the OTLP one
+// when there is an endpoint and on its own when there isn't. Use it for a pull
+// exporter; the promscrape subpackage builds a Prometheus one. A reader belongs
+// to one Init: shutdown closes it. Calls add up.
+//
+// The metric filter's attribute, exemplar and cardinality rules apply to every
+// reader. Its clearing of instrumentation scope attributes and the resource
+// filter apply to the OTLP export only, so what a reader of your own passes on
+// of those is up to it.
+func WithMetricReader(reader sdkmetric.Reader) Option {
+	return func(c *config) { c.readers = append(c.readers, reader) }
 }
 
 // InitWithOptions is Init with options. With no options the two are the same.
@@ -107,7 +122,7 @@ func InitWithOptions(ctx context.Context, service, otlpEndpoint string, opts ...
 	var emitter *logEmitter
 	var tracker *exportTracker
 	if strings.TrimSpace(otlpEndpoint) == "" {
-		tp, mp = newLocalProviders(res)
+		tp, mp = newLocalProviders(res, cfg)
 	} else {
 		tracker = newExportTracker(otlpEndpoint, cfg)
 		tp, mp, lp, err = newExportingProviders(ctx, res, otlpEndpoint, cfg, tracker)
@@ -165,13 +180,32 @@ func newResource(service string) (*resource.Resource, error) {
 	)
 }
 
-// newLocalProviders builds providers with no exporter or reader attached.
-// Spans are still sampled and carry valid span contexts, so propagation works;
-// they are simply never exported (Refs #12).
-func newLocalProviders(res *resource.Resource) (*sdktrace.TracerProvider, *sdkmetric.MeterProvider) {
+// newLocalProviders builds providers with no exporter attached. Spans are still
+// sampled and carry valid span contexts, so propagation works; they are simply
+// never exported (Refs #12). Metrics reach only the caller's own readers.
+func newLocalProviders(res *resource.Resource, cfg config) (*sdktrace.TracerProvider, *sdkmetric.MeterProvider) {
 	tp := sdktrace.NewTracerProvider(sdktrace.WithResource(res))
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res))
+	mp := sdkmetric.NewMeterProvider(meterOptions(res, cfg, newFilters(cfg).metrics)...)
 	return tp, mp
+}
+
+// meterOptions are the meter provider options every Init shares: the resource,
+// the caller's readers and, with the metric filter on, its rules.
+func meterOptions(res *resource.Resource, cfg config, filter *attrFilter) []sdkmetric.Option {
+	opts := []sdkmetric.Option{sdkmetric.WithResource(res)}
+	for _, reader := range cfg.readers {
+		opts = append(opts, sdkmetric.WithReader(reader))
+	}
+	if filter != nil {
+		// Exemplars keep the attributes a view drops, in the clear, so a view
+		// without this would move them instead of removing them.
+		opts = append(opts,
+			sdkmetric.WithView(sdkmetric.NewView(sdkmetric.Instrument{Name: "*"}, sdkmetric.Stream{AttributeFilter: filter.metricAttribute})),
+			sdkmetric.WithExemplarFilter(exemplar.AlwaysOffFilter),
+			sdkmetric.WithCardinalityLimit(metricCardinalityLimit),
+		)
+	}
+	return opts
 }
 
 // otlpOptions are the exporter options for one endpoint, per signal.
@@ -261,20 +295,11 @@ func newExportingProviders(ctx context.Context, res *resource.Resource, endpoint
 	}
 
 	var metricExporter sdkmetric.Exporter = metricExp
-	var metricOpts []sdkmetric.Option
 	if filter.metrics != nil {
 		metricExporter = filteredMetricExporter{Exporter: metricExporter}
-		// Exemplars keep the attributes a view drops, in the clear, so a view
-		// without this would move them instead of removing them.
-		metricOpts = append(metricOpts,
-			sdkmetric.WithView(sdkmetric.NewView(sdkmetric.Instrument{Name: "*"}, sdkmetric.Stream{AttributeFilter: filter.metrics.metricAttribute})),
-			sdkmetric.WithExemplarFilter(exemplar.AlwaysOffFilter),
-			sdkmetric.WithCardinalityLimit(metricCardinalityLimit),
-		)
 	}
-	mp := sdkmetric.NewMeterProvider(append(metricOpts,
+	mp := sdkmetric.NewMeterProvider(append(meterOptions(res, cfg, filter.metrics),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(trackedMetricExporter{Exporter: metricExporter, tracker: tracker})),
-		sdkmetric.WithResource(res),
 	)...)
 	if tracker.logsOff != "" {
 		return tp, mp, nil, nil

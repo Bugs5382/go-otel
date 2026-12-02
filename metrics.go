@@ -71,6 +71,23 @@ func Histogram(name, description, unit string) metric.Float64Histogram {
 	return h
 }
 
+// Gauge returns a Float64Gauge off the global meter, for a value that goes up
+// and down: Record sets what it reads now. unit is as in Histogram, and like
+// Counter it panics on a malformed name.
+//
+// Gauge returns the raw go.opentelemetry.io/otel/metric type; use NewGauge to
+// avoid a raw otel import.
+func Gauge(name, description, unit string) metric.Float64Gauge {
+	g, err := otel.Meter(meterName).Float64Gauge(name,
+		metric.WithDescription(description),
+		metric.WithUnit(unit),
+	)
+	if err != nil {
+		panic(fmt.Sprintf("go-otel: create gauge %q: %v", name, err))
+	}
+	return g
+}
+
 // CounterMetric is a neutral monotonic counter: Add records n against attrs.
 // No go.opentelemetry.io/otel type appears in this interface, so a package
 // that only depends on CounterMetric (built via NewCounter) never needs a raw
@@ -92,6 +109,12 @@ type HistogramMetric interface {
 	Record(ctx context.Context, v float64, attrs ...Attr)
 }
 
+// GaugeMetric is a neutral current-value recorder: Set replaces the value of
+// the series tagged with attrs. See CounterMetric for why it is not named Gauge.
+type GaugeMetric interface {
+	Set(ctx context.Context, v float64, attrs ...Attr)
+}
+
 // counterMetric adapts a raw metric.Int64Counter to CounterMetric, converting
 // neutral Attrs to attribute.KeyValue at the call site. Raw otel stays
 // internal to this type.
@@ -99,6 +122,13 @@ type counterMetric struct{ c metric.Int64Counter }
 
 // histogramMetric adapts a raw metric.Float64Histogram to HistogramMetric.
 type histogramMetric struct{ h metric.Float64Histogram }
+
+// gaugeMetric adapts a raw metric.Float64Gauge to GaugeMetric.
+type gaugeMetric struct{ g metric.Float64Gauge }
+
+func (g gaugeMetric) Set(ctx context.Context, v float64, attrs ...Attr) {
+	g.g.Record(ctx, v, metric.WithAttributes(toKeyValues(attrs)...))
+}
 
 func (c counterMetric) Add(ctx context.Context, n int64, attrs ...Attr) {
 	c.c.Add(ctx, n, metric.WithAttributes(toKeyValues(attrs)...))
@@ -118,4 +148,10 @@ func NewCounter(name, description string) CounterMetric {
 // the same instrument Histogram builds. Call after Init so measurements export.
 func NewHistogram(name, description, unit string) HistogramMetric {
 	return histogramMetric{h: Histogram(name, description, unit)}
+}
+
+// NewGauge builds a neutral GaugeMetric off the global meter, wrapping the same
+// instrument Gauge builds. Call after Init so measurements export.
+func NewGauge(name, description, unit string) GaugeMetric {
+	return gaugeMetric{g: Gauge(name, description, unit)}
 }
