@@ -2,7 +2,10 @@
 // and Meter providers from a single Init call, and provides convenience
 // instrument constructors plus RED HTTP middleware. With an empty endpoint, Init installs the providers and the
 // W3C propagator without any exporter, so trace context still propagates while
-// spans and metrics are dropped.
+// spans are dropped, and metrics too unless a reader was added.
+//
+// The promscrape subpackage serves the metrics for Prometheus to scrape, and
+// WithMetricReader adds any other metric reader.
 //
 // InitWithOptions is Init with options, such as WithInsecureSkipVerify for a
 // collector with a self-signed certificate. ExportState reports the last
@@ -17,20 +20,20 @@
 // errors. WithTraceAllowAttributes, WithMetricAllowAttributes and the other allow
 // options name what may pass. Without these options nothing is filtered.
 //
-// Counter, Histogram, and Metrics return or accept raw go.opentelemetry.io/otel
+// Counter, Histogram, Gauge, and Metrics return or accept raw go.opentelemetry.io/otel
 // types and remain unchanged for existing callers. A consumer that wants to
 // avoid any raw otel import in its own code should instead use:
 //
 //   - Attr and KV to build a neutral attribute (no attribute.KeyValue).
-//   - NewCounter/NewHistogram, returning the neutral CounterMetric/
-//     HistogramMetric interfaces (no metric.Int64Counter/Float64Histogram).
+//   - NewCounter/NewHistogram/NewGauge, returning the neutral CounterMetric/
+//     HistogramMetric/GaugeMetric interfaces (no raw metric instruments).
 //   - GRPCServerStatsHandler/GRPCClientStatsHandler, returning
 //     google.golang.org/grpc/stats.Handler (a gRPC transport type, not otel)
 //     for grpc.StatsHandler/grpc.WithStatsHandler, so wiring gRPC
 //     instrumentation never requires importing otelgrpc directly.
 //
-// The neutral interfaces are named CounterMetric/HistogramMetric rather than
-// Counter/Histogram because those names are already taken by the raw-returning
+// The neutral interfaces are named CounterMetric/HistogramMetric/GaugeMetric
+// rather than Counter/Histogram/Gauge because those names are already taken by the raw-returning
 // functions above, and Go does not allow a function and a type to share a name
 // in one package.
 package otel
